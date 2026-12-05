@@ -1,6 +1,7 @@
-//! `lanpull service` — thin wrappers over systemctl.
+//! `lanpull service` — thin wrappers over systemctl and journalctl.
 
-use std::process::Command;
+use std::io::IsTerminal as _;
+use std::process::{Command, Stdio};
 
 use clap::Subcommand;
 use lanpull_core::error::{Error, Result};
@@ -24,6 +25,8 @@ struct ServiceInfo {
 
 /// The systemd unit name.
 const SERVICE: &str = "lanpull.service";
+/// The group whose members may read the system journal.
+const JOURNAL_GROUP: &str = "systemd-journal";
 
 /// Service operations.
 #[derive(Debug, Subcommand)]
@@ -62,6 +65,10 @@ pub struct LogsArgs {
     /// Only show entries newer than this duration (for example `1h`) or timestamp.
     #[arg(long)]
     pub since: Option<String>,
+    /// Follow the log. It is followed by default only on a terminal; a
+    /// non-interactive caller gets a finite snapshot.
+    #[arg(long, conflicts_with = "no_follow")]
+    pub follow: bool,
     /// Do not follow the log.
     #[arg(long)]
     pub no_follow: bool,
@@ -76,12 +83,15 @@ pub fn run(command: ServiceCommand) -> Result<Outcome> {
         ServiceCommand::Start => control("start", "started"),
         ServiceCommand::Stop => control("stop", "stopped"),
         ServiceCommand::Restart => control("restart", "restarted"),
-        ServiceCommand::Status => stream(&[
+        ServiceCommand::Status => systemctl_stream(&[
             "--no-pager".to_string(),
             "status".to_string(),
             SERVICE.to_string(),
         ]),
-        ServiceCommand::Logs(args) => stream(&journal_args(&args)),
+        ServiceCommand::Logs(args) => {
+            let follow = args.follow || (!args.no_follow && std::io::stdout().is_terminal());
+            journal(&journal_args(&args, follow))
+        }
     }
 }
 
@@ -90,8 +100,12 @@ pub fn run(command: ServiceCommand) -> Result<Outcome> {
 /// A `--since` value that parses as a duration becomes an absolute `@<epoch>`,
 /// so it does not depend on `journalctl`'s English time parser; any other value
 /// is passed through unchanged.
-fn journal_args(args: &LogsArgs) -> Vec<String> {
-    let mut out = vec!["-u".to_string(), SERVICE.to_string()];
+fn journal_args(args: &LogsArgs, follow: bool) -> Vec<String> {
+    let mut out = vec![
+        "--no-pager".to_string(),
+        "-u".to_string(),
+        SERVICE.to_string(),
+    ];
     if let Some(lines) = args.lines {
         out.push("-n".to_string());
         out.push(lines.to_string());
@@ -104,7 +118,7 @@ fn journal_args(args: &LogsArgs) -> Vec<String> {
         out.push("-p".to_string());
         out.push(priority.clone());
     }
-    if !args.no_follow {
+    if follow {
         out.push("-f".to_string());
     }
     out
@@ -128,9 +142,17 @@ fn control(verb: &str, past: &str) -> Result<Outcome> {
         .map_err(|e| Error::Server(format!("could not run systemctl: {e}")))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        if detail.contains("Interactive authentication required")
+            || detail.contains("Access denied")
+        {
+            return Err(Error::Server(format!(
+                "systemctl {verb} {SERVICE} needs authorization: {detail}; \
+                 install the lanpull polkit rule with 'make install'"
+            )));
+        }
         return Err(Error::Server(format!(
-            "systemctl {verb} {SERVICE} failed: {}",
-            stderr.trim()
+            "systemctl {verb} {SERVICE} failed: {detail}"
         )));
     }
     Ok(Outcome::new()
@@ -143,12 +165,12 @@ fn control(verb: &str, past: &str) -> Result<Outcome> {
 
 /// Run a read-only systemctl verb, forwarding its output to the terminal.
 ///
-/// `status` and `logs` are pass-through: their human output *is* the result, so
-/// they write straight to the inherited stdio and return an empty outcome
-/// instead of buffering it. This is the documented exception to the `--json`
-/// envelope contract.
+/// `status` is a pass-through: its human output *is* the result, so it writes
+/// straight to the inherited stdio and returns an empty outcome instead of
+/// buffering it. This is the documented exception to the `--json` envelope
+/// contract.
 #[allow(clippy::disallowed_methods)] // the CLI is the one crate that may spawn `systemctl`
-fn stream(args: &[String]) -> Result<Outcome> {
+fn systemctl_stream(args: &[String]) -> Result<Outcome> {
     let status = Command::new("systemctl")
         .args(args)
         .status()
@@ -159,6 +181,121 @@ fn stream(args: &[String]) -> Result<Outcome> {
         tracing::debug!("systemctl {} exited with {status}", args.join(" "));
     }
     Ok(Outcome::new().with_data(&ServiceInfo { service: SERVICE }))
+}
+
+/// Stream the system journal for the unit.
+///
+/// `journalctl` is tried first. When the current session does not have the
+/// `systemd-journal` group yet (a fresh `make install` adds the operator but the
+/// process still carries the old group set), retry through `sg` so an agent can
+/// read logs without logging in again. The retry only runs when the operator is
+/// actually listed as a member, so `sg` never prompts for a password.
+#[allow(clippy::disallowed_methods)] // the CLI is the one crate that may spawn `journalctl`
+fn journal(args: &[String]) -> Result<Outcome> {
+    let status = Command::new("journalctl")
+        .args(args)
+        .stdin(Stdio::null())
+        .status()
+        .map_err(|e| Error::Server(format!("could not run journalctl: {e}")))?;
+    if status.success() {
+        return Ok(Outcome::new().with_data(&ServiceInfo { service: SERVICE }));
+    }
+
+    if group_member(JOURNAL_GROUP) {
+        let command = journal_command(args);
+        let retried = Command::new("sg")
+            .arg(JOURNAL_GROUP)
+            .arg("-c")
+            .arg(&command)
+            .stdin(Stdio::null())
+            .status()
+            .map_err(|e| Error::Server(format!("could not run sg: {e}")))?;
+        if retried.success() {
+            return Ok(Outcome::new().with_data(&ServiceInfo { service: SERVICE }));
+        }
+    }
+
+    Err(Error::Server(format!(
+        "journalctl -u {SERVICE} failed; join the '{JOURNAL_GROUP}' group \
+         (for example with 'make install') and retry"
+    )))
+}
+
+/// Build a shell command line for the `sg` retry.
+fn journal_command(args: &[String]) -> String {
+    let mut command = String::from("journalctl");
+    for arg in args {
+        command.push(' ');
+        command.push_str(&shell_quote(arg));
+    }
+    command
+}
+
+/// Quote one argument for a POSIX shell command string.
+fn shell_quote(value: &str) -> String {
+    let mut quoted = String::from("'");
+    for character in value.chars() {
+        if character == '\'' {
+            quoted.push_str("'\\''");
+        } else {
+            quoted.push(character);
+        }
+    }
+    quoted.push('\'');
+    quoted
+}
+
+/// Return whether the current user is root or is listed in `group`.
+fn group_member(group: &str) -> bool {
+    let Some(uid) = effective_uid() else {
+        return false;
+    };
+    if uid == 0 {
+        return true;
+    }
+    let user = std::fs::read_to_string("/etc/passwd")
+        .ok()
+        .and_then(|text| {
+            text.lines().find_map(|line| {
+                let mut fields = line.split(':');
+                let name = fields.next()?;
+                let _password = fields.next()?;
+                let entry_uid = fields.next()?.parse::<u32>().ok()?;
+                (entry_uid == uid).then(|| name.to_string())
+            })
+        });
+    let Some(user) = user else {
+        return false;
+    };
+    let Ok(text) = std::fs::read_to_string("/etc/group") else {
+        return false;
+    };
+    text.lines().any(|line| {
+        let mut fields = line.split(':');
+        let name = fields.next().unwrap_or_default();
+        if name != group {
+            return false;
+        }
+        let _password = fields.next();
+        let _gid = fields.next();
+        fields
+            .next()
+            .is_some_and(|members| members.split(',').any(|member| member == user))
+    })
+}
+
+/// The process's effective UID, read from `/proc/self/status`.
+fn effective_uid() -> Option<u32> {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()?
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("Uid:")?
+                .split_whitespace()
+                .nth(1)?
+                .parse::<u32>()
+                .ok()
+        })
 }
 
 #[cfg(test)]
@@ -177,6 +314,7 @@ mod tests {
         LogsArgs {
             lines: None,
             since: None,
+            follow: false,
             no_follow: false,
             priority: None,
         }
@@ -185,8 +323,13 @@ mod tests {
     #[test]
     fn default_follows_the_unit() {
         assert_eq!(
-            journal_args(&args()),
-            vec!["-u".to_string(), SERVICE.to_string(), "-f".to_string()]
+            journal_args(&args(), true),
+            vec![
+                "--no-pager".to_string(),
+                "-u".to_string(),
+                SERVICE.to_string(),
+                "-f".to_string()
+            ]
         );
     }
 
@@ -195,8 +338,12 @@ mod tests {
         let mut value = args();
         value.no_follow = true;
         assert_eq!(
-            journal_args(&value),
-            vec!["-u".to_string(), SERVICE.to_string()]
+            journal_args(&value, false),
+            vec![
+                "--no-pager".to_string(),
+                "-u".to_string(),
+                SERVICE.to_string()
+            ]
         );
     }
 
@@ -205,17 +352,29 @@ mod tests {
         let value = LogsArgs {
             lines: Some(100),
             since: Some("3600s".to_string()),
+            follow: false,
             no_follow: true,
             priority: Some("err".to_string()),
         };
-        let built = journal_args(&value);
-        assert_eq!(built[0], "-u");
-        assert_eq!(built[1], SERVICE);
+        let built = journal_args(&value, false);
+        assert_eq!(built[0], "--no-pager");
+        assert_eq!(built[1], "-u");
+        assert_eq!(built[2], SERVICE);
         assert!(built.contains(&"-n".to_string()));
         assert!(built.contains(&"100".to_string()));
         assert!(built.contains(&"-p".to_string()));
         assert!(built.contains(&"err".to_string()));
         assert!(built.iter().any(|arg| arg.starts_with('@')));
         assert!(!built.contains(&"-f".to_string()));
+    }
+
+    #[test]
+    fn journal_command_quotes_arguments() {
+        let command = journal_command(&[
+            "-u".to_string(),
+            "some unit".to_string(),
+            "it's".to_string(),
+        ]);
+        assert_eq!(command, "journalctl '-u' 'some unit' 'it'\\''s'");
     }
 }

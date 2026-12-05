@@ -6,6 +6,11 @@ AGENTS.md
 config/lanpull.conf
 config/lanpull.clients
 config/lanpull.access.json
+config/lanpull.networks.json
+**/server.key
+**/net-*.key
+**/client-ready/
+**/auth
 
 # --- Internal development documents (not distributed) ---------------------
 # Public exceptions: docs/CONTRIBUTING.md, docs/SECURITY.md, docs/REFERENCE.md.

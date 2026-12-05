@@ -29,6 +29,7 @@ import functools
 import hashlib
 import http.client
 import json
+import math
 import os
 import re
 import socket
@@ -39,12 +40,13 @@ from pathlib import Path
 from typing import Any, cast
 from urllib.parse import quote, urlsplit
 
-__version__ = "2.3.1"
+__version__ = "2.3.2"
 
 SCHEME = "whole-file-v1"
 SHARE_PREFIX = "/_lanpull/share/"
 BUNDLE_MANIFEST_PATH = "/_lanpull/client/manifest.json"
 BUNDLE_PREFIX = "/_lanpull/client/"
+BUNDLE_FILES = frozenset({"pull.py", "VERSION"})
 MIRROR_KEY = "MIRROR_"
 
 CONF_NAME = "lanpull.conf"
@@ -197,12 +199,22 @@ def read_auth(path: Path) -> str:
 
 
 def load_ssl_context(cert: Path) -> ssl.SSLContext:
-    """Build a TLS context pinned to the given certificate."""
+    """Build a TLS context pinned only to the given certificate.
+
+    ``create_default_context`` would also load the system trust store, so any
+    publicly trusted certificate could impersonate the server. A client context
+    with only this file loaded keeps the pin strict.
+    """
     if not cert.is_file():
         raise FatalError(f"ERROR: no pinned certificate at {cert}")
     try:
-        return ssl.create_default_context(cafile=str(cert))
-    except ssl.SSLError as exc:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.verify_mode = ssl.CERT_REQUIRED
+        context.check_hostname = True
+        context.load_verify_locations(cafile=str(cert))
+        return context
+    except (ssl.SSLError, OSError) as exc:
         raise FatalError(f"ERROR: cannot read the pinned certificate at {cert}: {exc}") from exc
 
 
@@ -219,7 +231,7 @@ def parse_server_url(url: str) -> tuple[str, int]:
 
 def validate_path(path: str) -> None:
     """Reject an unsafe manifest path, aborting the whole manifest."""
-    if not path or path.startswith("/") or "\x00" in path:
+    if not path or len(path) > 4096 or path.startswith("/") or "\x00" in path:
         raise FatalError(f"ERROR: unsafe path in manifest: {path}")
     for segment in path.split("/"):
         if segment in ("", ".", "..", RESERVED):
@@ -236,6 +248,7 @@ def parse_manifest(data: dict[str, Any]) -> tuple[str, list[Entry]]:
         raise FatalError("ERROR: invalid manifest: files is not a list")
 
     entries: list[Entry] = []
+    seen: set[str] = set()
     for raw in raw_files:
         if not isinstance(raw, dict):
             raise FatalError("ERROR: invalid manifest: bad entry")
@@ -246,13 +259,22 @@ def parse_manifest(data: dict[str, Any]) -> tuple[str, list[Entry]]:
         if not isinstance(path, str):
             raise FatalError("ERROR: invalid manifest: bad path")
         validate_path(path)
-        if not isinstance(size, int) or isinstance(size, bool):
+        if path in seen:
+            raise FatalError(f"ERROR: invalid manifest: duplicate path {path}")
+        seen.add(path)
+        if not isinstance(size, int) or isinstance(size, bool) or size < 0:
             raise FatalError(f"ERROR: invalid manifest: bad size for {path}")
         if not isinstance(mtime, (int, float)) or isinstance(mtime, bool):
             raise FatalError(f"ERROR: invalid manifest: bad mtime for {path}")
-        if not isinstance(digest, str):
+        try:
+            mtime_value = float(mtime)
+        except (OverflowError, ValueError) as exc:
+            raise FatalError(f"ERROR: invalid manifest: bad mtime for {path}") from exc
+        if not math.isfinite(mtime_value):
+            raise FatalError(f"ERROR: invalid manifest: bad mtime for {path}")
+        if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
             raise FatalError(f"ERROR: invalid manifest: bad sha256 for {path}")
-        entries.append(Entry(path=path, size=size, mtime=float(mtime), sha256=digest))
+        entries.append(Entry(path=path, size=size, mtime=mtime_value, sha256=digest))
     return scheme, entries
 
 
@@ -586,9 +608,16 @@ def load_partials(path: Path) -> dict[str, str]:
 
 
 def write_atomic(path: Path, text: str) -> None:
-    """Write text through a sibling temporary file and an atomic replace."""
+    """Write text through a sibling temporary file and an atomic replace.
+
+    ``O_NOFOLLOW`` keeps a pre-existing symlink at the temporary name from
+    redirecting the write outside the client directory.
+    """
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
+    descriptor = os.open(tmp, flags, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        handle.write(text)
     tmp.replace(path)
 
 
@@ -1165,6 +1194,7 @@ def run_self_update(cdir: Path, client: HttpClient, assume_yes: bool = False) ->
     files = data.get("files")
     if not isinstance(files, list):
         raise FatalError("ERROR: invalid bundle manifest")
+    seen: set[str] = set()
     for raw in files:
         if not isinstance(raw, dict):
             raise FatalError("ERROR: invalid bundle manifest")
@@ -1172,18 +1202,19 @@ def run_self_update(cdir: Path, client: HttpClient, assume_yes: bool = False) ->
         digest = raw.get("sha256")
         if (
             not isinstance(name, str)
-            or not name
-            or "/" in name
-            or name in (".", "..")
+            or name not in BUNDLE_FILES
+            or name in seen
             or not isinstance(digest, str)
+            or re.fullmatch(r"[0-9a-f]{64}", digest) is None
         ):
             raise FatalError("ERROR: invalid bundle manifest")
+        seen.add(name)
         part = cdir / f"{name}.part"
         download_bundle_file(client, name, part)
         if sha256_file(part) != digest:
             part.unlink(missing_ok=True)
             raise FatalError(f"ERROR: {name}: update checksum mismatch, client not replaced")
-        part.chmod(0o755)
+        part.chmod(0o755 if name == "pull.py" else 0o644)
         part.replace(cdir / name)
 
     print(f"client updated {local} -> {version}")
@@ -1254,14 +1285,19 @@ def clean_targets(cdir: Path, mirrors: dict[str, Path]) -> list[Path]:
 
 
 def _unsafe_mirror(path: Path) -> bool:
-    """Return whether a mirror path is too broad to scan."""
+    """Return whether a mirror path is too broad to scan or delete under."""
     text = str(path).strip()
-    if not text or text == "/":
+    if not text:
         return True
     try:
-        return path.expanduser().resolve() == Path("/")
+        resolved = path.expanduser().resolve()
     except OSError:
         return True
+    if resolved == Path("/") or resolved == Path.home():
+        return True
+    # A top-level directory such as /etc, /home, or /srv is never a mirror:
+    # --mirror would delete every file below it that is not in the manifest.
+    return len(resolved.parts) == 2
 
 
 def _mirror_busy(root: Path) -> bool:

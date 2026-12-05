@@ -15,6 +15,7 @@ use lanpull_store::status;
 use serde::Serialize;
 
 use crate::cli::Outcome;
+use crate::cli::names;
 use crate::cli::output::format_rows;
 use crate::manifest_helpers::report_regeneration;
 
@@ -153,13 +154,6 @@ struct AccountRemoved {
     dry_run: bool,
 }
 
-/// `account passwd` payload (never carries the password).
-#[derive(Debug, Serialize)]
-struct AccountPasswd {
-    account: String,
-    staged: bool,
-}
-
 /// `account export` payload.
 #[derive(Debug, Serialize)]
 struct AccountExport {
@@ -215,7 +209,9 @@ pub fn run(config_path: &Path, command: AccountCommand) -> Result<Outcome> {
         AccountCommand::Add(args) => add(config_path, args),
         AccountCommand::Remove { name, yes, dry_run } => remove(config_path, &name, yes, dry_run),
         AccountCommand::List => list(config_path),
-        AccountCommand::Passwd { name, output } => passwd(config_path, &name, output.as_deref()),
+        AccountCommand::Passwd { name, output } => {
+            crate::cli::account_passwd::run(config_path, &name, output.as_deref())
+        }
         AccountCommand::Export(args) => export(config_path, args),
         AccountCommand::Arm(args) => arm(config_path, args),
         AccountCommand::Disarm(args) => disarm(config_path, args),
@@ -224,6 +220,7 @@ pub fn run(config_path: &Path, command: AccountCommand) -> Result<Outcome> {
 
 /// Create an account and stage a client folder.
 fn add(config_path: &Path, args: AddArgs) -> Result<Outcome> {
+    names::account(&args.name)?;
     let config = Config::load(config_path)?;
     if args.dry_run {
         let accounts = Clients::load(&config.clients_path)?;
@@ -260,10 +257,17 @@ fn add(config_path: &Path, args: AddArgs) -> Result<Outcome> {
 /// Revoke an account and drop its policy deltas.
 fn remove(config_path: &Path, name: &str, yes: bool, dry_run: bool) -> Result<Outcome> {
     let config = Config::load(config_path)?;
+    if !clients::valid_account_name(name) {
+        return Err(Error::Account(format!(
+            "invalid account name '{name}': must match {}",
+            clients::ACCOUNT_NAME_PATTERN
+        )));
+    }
     let mut accounts = Clients::load(&config.clients_path)?;
     if accounts.get(name).is_none() {
         return Err(Error::Account(format!("no such account: {name}")));
     }
+    let mut policy = policy::Policy::load(&config.access_path)?;
     if dry_run {
         return Ok(Outcome::new()
             .line(format!("would remove account {name}"))
@@ -273,22 +277,26 @@ fn remove(config_path: &Path, name: &str, yes: bool, dry_run: bool) -> Result<Ou
             }));
     }
     crate::confirm::require(yes, &format!("remove account {name}"))?;
-    accounts.remove(name);
-    accounts.save(&config.clients_path)?;
 
-    let mut policy = policy::Policy::load(&config.access_path)?;
+    // The staged folder holds the plaintext password (`auth`); revoking an
+    // account must not leave that credential behind in the state directory.
+    // Remove it before the records change, so a failure here leaves the account
+    // intact rather than orphaning the credential.
+    let staging = config.state_dir.join("client-ready").join(name);
+    if staging.is_dir() {
+        std::fs::remove_dir_all(&staging)?;
+    }
+
+    accounts.remove(name);
     policy.remove_account(name);
+    // Save the policy first: if the accounts write then fails, the account
+    // still exists and can be removed again.
     policy.save(&config.access_path)?;
+    accounts.save(&config.clients_path)?;
 
     let dir = config.access_dir().join(name);
     if dir.is_dir() {
         std::fs::remove_dir_all(&dir)?;
-    }
-    // The staged folder holds the plaintext password (`auth`); revoking an
-    // account must not leave that credential behind in the state directory.
-    let staging = config.state_dir.join("client-ready").join(name);
-    if staging.is_dir() {
-        std::fs::remove_dir_all(&staging)?;
     }
     let mut arm = ArmState::load(&config.arm_path())?;
     let was_armed = arm.disarm(name);
@@ -353,53 +361,9 @@ fn list(config_path: &Path) -> Result<Outcome> {
     Ok(Outcome::text(lines).with_data(&rows))
 }
 
-/// Rotate an account password and refresh its staged auth file.
-///
-/// When the staging folder is missing and `--output <dir>` is given, the whole
-/// folder is rebuilt from the current configuration; otherwise the rotated
-/// password is only written when the folder already exists.
-fn passwd(config_path: &Path, name: &str, output: Option<&Path>) -> Result<Outcome> {
-    let config = Config::load(config_path)?;
-    let mut accounts = Clients::load(&config.clients_path)?;
-    let password = clients::generate_password();
-    let hash = clients::hash_password(&password)?;
-    if !accounts.set_hash(name, hash) {
-        return Err(Error::Account(format!("no such account: {name}")));
-    }
-    accounts.save(&config.clients_path)?;
-
-    let staging = config.state_dir.join("client-ready").join(name);
-    let staged = staging.join("auth");
-    if staged.is_file() {
-        lanpull_core::atomic::write_private(&staged, format!("{name}:{password}\n").as_bytes())?;
-        lanpull_core::account::refresh_staging(&config, name)?;
-    } else if let Some(output) = output {
-        let auth = format!("{name}:{password}\n");
-        lanpull_core::account::restage(&config, name, output, &auth)?;
-    }
-    let staged_present = staged.is_file();
-    // The password is a secret: it goes to stderr (diagnostics) so it never
-    // lands in stdout data or the JSON envelope.
-    eprintln!("password for {name}: {password}");
-    let mut outcome = Outcome::new().line(if staged_present {
-        format!("rotated password for {name} (auth file updated)")
-    } else {
-        format!("rotated password for {name}")
-    });
-    if !staged_present {
-        outcome = outcome.warn(format!(
-            "no staged folder for {name}; pass --output <dir> to rebuild it"
-        ));
-    }
-    outcome.set_data(&AccountPasswd {
-        account: name.to_string(),
-        staged: staged_present,
-    })?;
-    Ok(outcome)
-}
-
 /// Export a staged client folder.
 fn export(config_path: &Path, args: ExportArgs) -> Result<Outcome> {
+    names::account(&args.name)?;
     let config = Config::load(config_path)?;
     if args.dry_run {
         let accounts = Clients::load(&config.clients_path)?;

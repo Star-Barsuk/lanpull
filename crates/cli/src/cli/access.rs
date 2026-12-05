@@ -11,6 +11,7 @@ use lanpull_core::policy::{self, Policy};
 use serde::Serialize;
 
 use crate::cli::Outcome;
+use crate::cli::names;
 use crate::cli::output::format_rows;
 use crate::manifest_helpers::report_regeneration;
 
@@ -256,7 +257,7 @@ pub fn run(config_path: &Path, command: AccessCommand) -> Result<Outcome> {
             GroupAccessCommand::List(args) => group_access_list(config_path, args),
         },
         AccessCommand::Import { from, dry_run } => import(config_path, &from, dry_run),
-        AccessCommand::Doctor => doctor(config_path),
+        AccessCommand::Doctor => crate::cli::access_doctor::run(config_path),
         AccessCommand::Apply => apply(config_path),
     }
 }
@@ -282,12 +283,6 @@ struct RuleMutation {
 struct RuleImport {
     imported: usize,
     dry_run: bool,
-}
-
-/// `access doctor` payload.
-#[derive(Debug, Serialize)]
-struct AccessDoctor {
-    warnings: Vec<String>,
 }
 
 /// The text/data result of a rule mutation.
@@ -400,6 +395,7 @@ fn public_list(config_path: &Path, args: PublicListArgs) -> Result<Outcome> {
 
 /// Add personal files for one client.
 fn client_add(config_path: &Path, name: &str, specs: &[String], dry_run: bool) -> Result<Outcome> {
+    names::account(name)?;
     let config = Config::load(config_path)?;
     let accounts = Clients::load(&config.clients_path)?;
     let mut policy = Policy::load(&config.access_path)?;
@@ -430,6 +426,7 @@ fn client_remove(
     yes: bool,
     dry_run: bool,
 ) -> Result<Outcome> {
+    names::account(name)?;
     if !dry_run {
         crate::confirm::require(yes, &format!("change access for {name}"))?;
     }
@@ -462,6 +459,7 @@ fn group_access_add(
     specs: &[String],
     dry_run: bool,
 ) -> Result<Outcome> {
+    names::group(group)?;
     let config = Config::load(config_path)?;
     let mut policy = Policy::load(&config.access_path)?;
     for spec in specs {
@@ -491,6 +489,7 @@ fn group_access_remove(
     yes: bool,
     dry_run: bool,
 ) -> Result<Outcome> {
+    names::group(group)?;
     if !dry_run {
         crate::confirm::require(yes, &format!("change access for group {group}"))?;
     }
@@ -709,100 +708,6 @@ fn import(config_path: &Path, from: &Path, dry_run: bool) -> Result<Outcome> {
     report_regeneration(&config, &mut outcome)?;
     outcome.set_data(&data)?;
     Ok(outcome)
-}
-
-/// Check the policy for unknown shares, missing files, and empty accounts.
-fn doctor(config_path: &Path) -> Result<Outcome> {
-    let config = Config::load(config_path)?;
-    let policy = Policy::load(&config.access_path)?;
-    let clients = Clients::load(&config.clients_path)?;
-    let mut warnings: Vec<String> = Vec::new();
-
-    for share in policy.shares.keys() {
-        if !config.shares.contains_key(share) {
-            warnings.push(format!("policy references unknown share {share}"));
-        }
-    }
-
-    for (share, share_policy) in &policy.shares {
-        let Some(root) = config.shares.get(share) else {
-            continue;
-        };
-        for path in &share_policy.public {
-            check_exists(root, share, path, &mut warnings);
-        }
-        for (account, deltas) in &share_policy.clients {
-            if clients.get(account).is_none() {
-                warnings.push(format!("policy references unknown account {account}"));
-            }
-            for path in &deltas.add {
-                check_exists(root, share, path, &mut warnings);
-            }
-            for path in &deltas.remove {
-                if !share_policy.public.contains(path) {
-                    warnings.push(format!(
-                        "{account}: removes {share}:{path} which is not in the public set"
-                    ));
-                }
-            }
-        }
-        for (group, deltas) in &share_policy.groups {
-            if !policy.groups.contains_key(group) {
-                warnings.push(format!("policy references unknown group {group}"));
-            }
-            for path in &deltas.add {
-                check_exists(root, share, path, &mut warnings);
-            }
-            for path in &deltas.remove {
-                if !share_policy.public.contains(path) {
-                    warnings.push(format!(
-                        "{group}: removes {share}:{path} which is not in the public set"
-                    ));
-                }
-            }
-        }
-    }
-
-    for (group, def) in &policy.groups {
-        for member in &def.members {
-            if clients.get(member).is_none() && !policy.groups.contains_key(member) {
-                warnings.push(format!("group {group} references unknown member {member}"));
-            }
-        }
-        if def.members.is_empty() {
-            warnings.push(format!("group {group} has no members"));
-        }
-    }
-
-    let access = policy.expand(&clients)?;
-    for account in clients.iter() {
-        if !access.has_rules(&account.name) {
-            warnings.push(format!("account {} can pull nothing", account.name));
-        }
-    }
-
-    let summary = if warnings.is_empty() {
-        "access policy looks consistent".to_string()
-    } else {
-        format!("{} warning(s)", warnings.len())
-    };
-    let mut outcome = Outcome::new().line(summary);
-    outcome.set_data(&AccessDoctor {
-        warnings: warnings.clone(),
-    })?;
-    outcome.warnings = warnings;
-    Ok(outcome)
-}
-
-/// Check that a listed path exists under the share.
-fn check_exists(root: &Path, share: &str, path: &str, warnings: &mut Vec<String>) {
-    if path.contains('*') {
-        return;
-    }
-    match policy::resolve(root, path) {
-        Some(full) if full.is_file() => {}
-        _ => warnings.push(format!("{share}: listed path does not exist: {path}")),
-    }
 }
 
 /// Regenerate manifests after a manual policy edit.

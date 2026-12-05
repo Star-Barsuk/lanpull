@@ -46,6 +46,9 @@ CLIENT_DIR     ?= client
 STATE_DIR      ?= /var/lib/lanpull
 STATE_DIR_ABS  := $(abspath $(STATE_DIR))
 CONFIG_DIR_ABS := $(abspath $(CONFIG_DIR))
+SHARE_PARENT   ?= /srv/lanpull
+POLKIT_DEST    ?= /etc/polkit-1/rules.d/50-lanpull.rules
+JOURNAL_GROUP  ?= systemd-journal
 CONFIRM ?=
 
 SCRIPTS := scripts
@@ -54,11 +57,13 @@ CRATES    := core store http cli
 
 UNINSTALL_CMD = $(SCRIPTS)/uninstall.sh --binary "$(LANPULL)" --unit "$(UNIT)" \
 	--state-dir "$(STATE_DIR_ABS)" --conf-dir "$(CONFIG_DIR_ABS)" \
-	--service "$(SERVICE)"
+	--polkit "$(POLKIT_DEST)" --service "$(SERVICE)"
 
 .PHONY: help doctor setup build build-debug install uninstall wipe \
-        clean distclean confirm check-build-tools dast load soak \
-        test-musl lint-whitespace check-git
+        clean distclean confirm check-build-tools check-tools dast load soak \
+        test-musl test-all e2e cli-test guard-test client-bundle \
+        client-format client-coverage hooks release release-check release-repro \
+        publish publish-draft lint-whitespace check-git
 
 help: ## Show available targets
 	@$(SCRIPTS)/help.sh
@@ -77,8 +82,9 @@ doctor: ## Print the toolchain and optional tool status
 		fi; \
 	done
 
-setup: ## Install the Rust target
+setup: ## Install the Rust target and the pinned gate tools
 	$(RUSTUP) target add $(TARGET)
+	kantei -C . setup
 
 build: check-build-tools ## Build the static server binary with embedded dependency metadata
 	$(CARGO) auditable build --release --locked --target $(TARGET)
@@ -94,13 +100,25 @@ check-build-tools:
 	@$(RUSTUP) target list --installed 2>/dev/null | grep -qx '$(TARGET)' || { \
 		echo "lanpull: Rust target $(TARGET) is missing; run 'make setup'" >&2; exit 1; }
 
+check-tools: ## Verify the pinned toolchain and gate tools
+	kantei -C . check-tools
+
+hooks: ## Install the repository git hooks
+	git config core.hooksPath .githooks
+
 install: build ## Install the binary, unit, config dir, and client bundle
+	@if [ "$$(id -u)" = 0 ] && [ -z "$${SUDO_USER:-}" ]; then \
+		echo "lanpull: refusing to install as root without SUDO_USER; run 'make install' as the operator (the script escalates only the system steps)" >&2; \
+		exit 1; \
+	fi
 	$(SCRIPTS)/install.sh \
 		--binary "$(BINARY)" --bin-dir "$(BIN_DIR)" \
 		--unit-src "$(abspath ./systemd/lanpull.service)" --unit-dest "$(UNIT)" \
 		--state-dir "$(STATE_DIR_ABS)" --operator "$(OPERATOR)" \
 		--group "$(OPERATOR_GROUP)" --conf-dir "$(CONFIG_DIR_ABS)" \
-		--client-dir "$(CLIENT_DIR)"
+		--client-dir "$(CLIENT_DIR)" --share-parent "$(abspath $(SHARE_PARENT))" \
+		--polkit-src "$(abspath ./systemd/lanpull.polkit.rules)" \
+		--polkit-dest "$(POLKIT_DEST)" --journal-group "$(JOURNAL_GROUP)"
 
 uninstall: confirm ## Remove the binary, unit, /etc/lanpull, and state (CONFIRM=1)
 	$(UNINSTALL_CMD)
@@ -108,6 +126,10 @@ uninstall: confirm ## Remove the binary, unit, /etc/lanpull, and state (CONFIRM=
 wipe: confirm ## Remove everything lanpull created (CONFIRM=1)
 	$(MAKE) distclean CONFIRM=1
 	$(UNINSTALL_CMD)
+
+client-bundle: ## Re-stage the client bundle into the state directory
+	install -Dm755 "$(CLIENT_DIR)/pull.py" "$(STATE_DIR)/client/pull.py"
+	install -Dm644 "$(CLIENT_DIR)/VERSION" "$(STATE_DIR)/client/VERSION"
 
 clean: ## Remove build artifacts and caches (no root)
 	$(CARGO) clean
@@ -148,6 +170,40 @@ dast: build ## Run the local DAST checks (testssl.sh + HTTP probes; not a gate)
 
 test-musl: check-build-tools ## Run the test suite against the musl target
 	$(CARGO) test --locked --workspace --target $(TARGET)
+
+test-all: ## Run the Rust and Python test suites
+	$(CARGO) test --locked --workspace
+	$(MAKE) -C $(CLIENT_DIR) test
+
+e2e: ## Run the loopback end-to-end smoke test
+	$(SCRIPTS)/gate-e2e.sh
+
+cli-test: ## Run the operator-style CLI test
+	$(SCRIPTS)/gate-cli-test.sh
+
+guard-test: ## Run the negative safety tests for the privileged scripts
+	$(SCRIPTS)/guard_test.sh
+
+client-format: ## Format the Python client
+	$(MAKE) -C $(CLIENT_DIR) format
+
+client-coverage: ## Run the Python client coverage report
+	$(MAKE) -C $(CLIENT_DIR) coverage
+
+release: ## Build the release archive (requires a signed gate receipt)
+	$(SCRIPTS)/release.sh
+
+release-check: ## Rehearse the release layout from the working tree
+	$(SCRIPTS)/release.sh --check
+
+release-repro: ## Build the archive twice and compare the hashes
+	$(SCRIPTS)/release-repro.sh
+
+publish-draft: ## Upload the release as a GitHub draft
+	$(SCRIPTS)/publish.sh --draft
+
+publish: ## Upload the release as a public GitHub release
+	$(SCRIPTS)/publish.sh
 
 
 

@@ -32,7 +32,7 @@ pub struct Created {
 /// has at least one effective access rule, and a certificate exists. Shared by
 /// [`create`] and the CLI's `account add --dry-run`, so the preview enforces the
 /// same preconditions as the real path.
-pub fn preflight(config: &Config, accounts: &Clients, name: &str) -> Result<()> {
+pub fn preflight(config: &Config, accounts: &Clients, name: &str) -> Result<policy::Policy> {
     if accounts.get(name).is_some() {
         return Err(Error::Account(format!("account {name} already exists")));
     }
@@ -57,7 +57,7 @@ pub fn preflight(config: &Config, accounts: &Clients, name: &str) -> Result<()> 
             config.cert_path.display()
         )));
     }
-    Ok(())
+    Ok(policy)
 }
 
 /// Create an account and stage its client folder.
@@ -74,7 +74,7 @@ pub fn create(
     local: bool,
 ) -> Result<Created> {
     let mut accounts = Clients::load(&config.clients_path)?;
-    preflight(config, &accounts, name)?;
+    let policy = preflight(config, &accounts, name)?;
 
     let pull_source = config.bundle_dir().join("pull.py");
     let password = clients::generate_password();
@@ -85,10 +85,10 @@ pub fn create(
         allowed_ip: ip,
         local,
     });
+    // Expand with the in-memory account so a brand-new account sees the public
+    // rules, before the accounts file is touched.
+    let access = policy.expand(&accounts)?;
     accounts.save(&config.clients_path)?;
-
-    // The account now exists, so the policy expands with its `public` rules.
-    let access = policy::load_access(config)?;
 
     let staging = config.state_dir.join("client-ready").join(name);
     if let Err(e) = stage(

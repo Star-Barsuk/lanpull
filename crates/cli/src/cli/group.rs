@@ -9,6 +9,7 @@ use lanpull_core::policy::Policy;
 use serde::Serialize;
 
 use crate::cli::Outcome;
+use crate::cli::names;
 use crate::cli::output::format_rows;
 use crate::manifest_helpers::report_regeneration;
 
@@ -198,6 +199,8 @@ fn member_add(
     members: &[String],
     dry_run: bool,
 ) -> Result<Outcome> {
+    names::group(group)?;
+    validate_members(members)?;
     let config = Config::load(config_path)?;
     let mut policy = Policy::load(&config.access_path)?;
     if !policy.groups.contains_key(group) {
@@ -233,6 +236,8 @@ fn member_remove(
     members: &[String],
     dry_run: bool,
 ) -> Result<Outcome> {
+    names::group(group)?;
+    validate_members(members)?;
     let config = Config::load(config_path)?;
     let mut policy = Policy::load(&config.access_path)?;
     if !policy.groups.contains_key(group) {
@@ -260,6 +265,14 @@ fn member_remove(
         dry_run: false,
     })?;
     Ok(outcome)
+}
+
+/// Validate every member name before a mutation.
+fn validate_members(members: &[String]) -> Result<()> {
+    for member in members {
+        names::account(member)?;
+    }
+    Ok(())
 }
 
 fn list(config_path: &Path, args: GroupListArgs) -> Result<Outcome> {

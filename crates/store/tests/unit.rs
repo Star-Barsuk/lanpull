@@ -134,6 +134,25 @@ fn account_create_rejects_duplicate_name() {
 }
 
 #[test]
+fn account_create_rejects_a_path_like_name() {
+    let (cfg, _dir) = account_config();
+
+    let mut policy = Policy::new();
+    policy
+        .share_mut("reports")
+        .unwrap()
+        .public
+        .insert("**".to_string());
+    policy.save(&cfg.access_path).unwrap();
+
+    let output = cfg.state_dir.join("mirror");
+    assert!(account::create(&cfg, "../escape", None, &output, false).is_err());
+    assert!(!cfg.state_dir.join("escape").exists());
+    let accounts = clients::Clients::load(&cfg.clients_path).unwrap();
+    assert!(accounts.get("../escape").is_none());
+}
+
+#[test]
 fn ignore_patterns_match() {
     use lanpull_core::ignore::is_builtin_ignored;
     for ignored in ["~lock.a", ".~lock.b", "a.tmp", "dir/a.part"] {
@@ -242,6 +261,27 @@ fn clients_roundtrip_with_optional_ip() {
     assert!(!loaded.get("alpha").unwrap().local);
     assert!(loaded.get("beta").unwrap().allowed_ip.is_none());
     assert!(loaded.get("beta").unwrap().local);
+}
+
+#[test]
+fn clients_reject_unsafe_account_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lanpull.clients");
+
+    let mut accounts = clients::Clients::new();
+    accounts.insert(clients::Account {
+        name: "../escape".to_string(),
+        hash: clients::hash_password("secret").unwrap(),
+        allowed_ip: None,
+        local: false,
+    });
+    assert!(accounts.save(&path).is_err());
+    assert!(!path.exists());
+
+    fs::write(&path, "../escape:HASH\nvalid:HASH\n").unwrap();
+    let loaded = clients::Clients::load(&path).unwrap();
+    assert_eq!(loaded.iter().count(), 1);
+    assert!(loaded.get("valid").is_some());
 }
 
 #[test]

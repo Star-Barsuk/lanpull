@@ -8,6 +8,7 @@
 //! filtering use.
 
 pub mod access;
+mod validate;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
@@ -120,73 +121,8 @@ impl Policy {
                 self.version
             )));
         }
-        for name in self.groups.keys() {
-            if !valid_share_name(name) {
-                return Err(Error::Config(format!(
-                    "invalid group name '{name}' in access policy"
-                )));
-            }
-        }
-        // Reject cyclic group membership before it can break expansion.
-        let mut visiting = BTreeSet::new();
-        let mut visited = BTreeSet::new();
-        for name in self.groups.keys() {
-            Self::detect_group_cycle(name, &self.groups, &mut visiting, &mut visited)?;
-        }
-        for (share, policy) in &self.shares {
-            if !valid_share_name(share) {
-                return Err(Error::Config(format!(
-                    "invalid share name '{share}' in access policy"
-                )));
-            }
-            for path in &policy.public {
-                validate_path(share, path)?;
-            }
-            for deltas in policy.clients.values() {
-                for path in &deltas.add {
-                    validate_path(share, path)?;
-                }
-                for path in &deltas.remove {
-                    validate_path(share, path)?;
-                }
-            }
-            for deltas in policy.groups.values() {
-                for path in &deltas.add {
-                    validate_path(share, path)?;
-                }
-                for path in &deltas.remove {
-                    validate_path(share, path)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Depth-first cycle detection over group membership.
-    fn detect_group_cycle(
-        name: &str,
-        groups: &BTreeMap<String, Group>,
-        visiting: &mut BTreeSet<String>,
-        visited: &mut BTreeSet<String>,
-    ) -> Result<()> {
-        if visited.contains(name) || !groups.contains_key(name) {
-            return Ok(());
-        }
-        if !visiting.insert(name.to_string()) {
-            return Err(Error::Config(format!(
-                "cyclic group membership at '{name}'"
-            )));
-        }
-        if let Some(group) = groups.get(name) {
-            for member in &group.members {
-                if groups.contains_key(member) {
-                    Self::detect_group_cycle(member, groups, visiting, visited)?;
-                }
-            }
-        }
-        visiting.remove(name);
-        visited.insert(name.to_string());
-        Ok(())
+        validate::groups(self)?;
+        validate::shares(self)
     }
 
     /// Expand the policy into a flat allow-list for the given accounts.
@@ -584,7 +520,11 @@ impl SharePolicy {
     }
 
     /// Return `true` when any `public` glob covers the concrete `path`.
-    fn public_covers(&self, path: &str) -> bool {
+    ///
+    /// Used by `access doctor` so a removal below a public glob is not reported
+    /// as inconsistent, and by the delta editor to decide whether a deny rule
+    /// is required.
+    pub fn public_covers(&self, path: &str) -> bool {
         self.public
             .iter()
             .any(|rule| Glob::parse(rule).is_ok_and(|glob| glob.covers(path)))
@@ -596,13 +536,6 @@ pub fn load_access(config: &Config) -> Result<Access> {
     let clients = Clients::load(&config.clients_path)?;
     let policy = Policy::load(&config.access_path)?;
     policy.expand(&clients)
-}
-
-/// Validate one share-relative path using the glob grammar.
-fn validate_path(share: &str, path: &str) -> Result<()> {
-    Glob::parse(path)
-        .map_err(|e| Error::Config(format!("invalid path '{path}' in share '{share}': {e}")))?;
-    Ok(())
 }
 
 /// Split a `<share>:<path>` rule spec into its parts.
@@ -780,6 +713,33 @@ mod tests {
             .public
             .insert("../escape".to_string());
         assert!(policy.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_principal_names() {
+        let mut client = Policy::new();
+        client
+            .share_mut("cube")
+            .unwrap()
+            .clients
+            .insert("../escape".to_string(), Deltas::default());
+        assert!(client.validate().is_err());
+
+        let mut group = Policy::new();
+        group
+            .share_mut("cube")
+            .unwrap()
+            .groups
+            .insert("Bad".to_string(), Deltas::default());
+        assert!(group.validate().is_err());
+
+        let mut member = Policy::new();
+        member
+            .group_mut("ok")
+            .unwrap()
+            .members
+            .insert("../escape".to_string());
+        assert!(member.validate().is_err());
     }
 
     #[test]

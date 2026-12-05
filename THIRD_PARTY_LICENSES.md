@@ -4689,7 +4689,7 @@ Used by:
 - itoa 1.0.18
 - libc 0.2.189
 - num-conv 0.2.2
-- pin-project-lite 0.2.17
+- pin-project-lite 0.2.19
 - proc-macro2 1.0.107
 - quote 1.0.47
 - r-efi 5.3.0

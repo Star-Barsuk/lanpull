@@ -63,7 +63,7 @@ impl Glob {
             if segment == "." || segment == ".." {
                 return Err(Error::Config(format!("invalid glob '{raw}': dot segment")));
             }
-            if segment.contains(relpath::RESERVED_PREFIX) {
+            if segment == relpath::RESERVED_PREFIX {
                 return Err(Error::Config(format!(
                     "invalid glob '{raw}': reserved prefix"
                 )));
@@ -218,6 +218,8 @@ mod tests {
         assert!(Glob::parse("a//b").is_err());
         assert!(Glob::parse("_lanpull/x").is_err());
         assert!(Glob::parse("a\0b").is_err());
+        // Only a segment equal to the reserved name is forbidden.
+        assert!(Glob::parse("my_lanpull_notes/**").is_ok());
         assert!(Glob::parse(".").is_err());
         assert!(Glob::parse("a/./b").is_err());
         assert!(Glob::parse("a/").is_err());

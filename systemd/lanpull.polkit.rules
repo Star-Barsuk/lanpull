@@ -1,0 +1,23 @@
+// lanpull polkit rule.
+//
+// Installed by `make install` as /etc/polkit-1/rules.d/50-lanpull.rules with
+// __LANPULL_USER__ substituted by the operator account. It allows that user to
+// start, stop, and restart only the lanpull unit, so the operator can run
+// `lanpull service start` without sudo. It does not grant any other unit or
+// system-wide service-management authority.
+
+polkit.addRule(function(action, subject) {
+    if (action.id != "org.freedesktop.systemd1.manage-units") {
+        return;
+    }
+    if (subject.user != "__LANPULL_USER__") {
+        return;
+    }
+    if (action.lookup("unit") != "lanpull.service") {
+        return;
+    }
+    var verb = action.lookup("verb");
+    if (verb == "start" || verb == "stop" || verb == "restart" || verb == "reload") {
+        return polkit.Result.YES;
+    }
+});

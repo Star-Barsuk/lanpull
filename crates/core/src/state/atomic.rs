@@ -8,7 +8,7 @@
 
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -25,6 +25,49 @@ fn tmp_path(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// Return the owner and group the destination file should keep.
+///
+/// An existing destination keeps its owner. A new file inherits the owner of
+/// its parent directory. This matters when a root process rewrites operator
+/// state: without it, `arm.json`, accounts, policy, and manifests would become
+/// `root`-owned and the unprivileged service could no longer read them.
+fn destination_owner(path: &Path) -> Option<(u32, u32)> {
+    if let Ok(metadata) = fs::metadata(path) {
+        return Some((metadata.uid(), metadata.gid()));
+    }
+    let parent = path.parent()?;
+    fs::metadata(parent)
+        .ok()
+        .map(|metadata| (metadata.uid(), metadata.gid()))
+}
+
+/// Return whether the current process has an effective UID of zero.
+fn running_as_root() -> bool {
+    fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status.lines().find_map(|line| {
+                line.strip_prefix("Uid:")?
+                    .split_whitespace()
+                    .nth(1)?
+                    .parse::<u32>()
+                    .ok()
+            })
+        })
+        .is_some_and(|uid| uid == 0)
+}
+
+/// Give a root-written temporary file the destination's owner before rename.
+fn preserve_owner(tmp: &Path, path: &Path) -> Result<()> {
+    if !running_as_root() {
+        return Ok(());
+    }
+    if let Some((uid, gid)) = destination_owner(path) {
+        std::os::unix::fs::chown(tmp, Some(uid), Some(gid))?;
+    }
+    Ok(())
+}
+
 /// Write `bytes` to `path` atomically with the given creation `mode`.
 ///
 /// The parent directory must exist. The temporary file is removed if writing
@@ -39,6 +82,8 @@ fn write_with_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
             .open(&tmp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
+        drop(file);
+        preserve_owner(&tmp, path)?;
         Ok(())
     };
     if let Err(e) = write() {

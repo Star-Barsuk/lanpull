@@ -20,6 +20,16 @@ pub fn set(config_path: &Path, key: &str, value: &str) -> Result<()> {
 /// rejected without touching the file and without a partial edit. With
 /// `dry_run` the validation still runs but nothing is written.
 pub fn set_many(config_path: &Path, changes: &[(&str, &str)], dry_run: bool) -> Result<()> {
+    for (key, value) in changes {
+        if key.is_empty() || key.chars().any(|c| c.is_control() || c == '=') {
+            return Err(Error::Usage(format!("invalid configuration key: {key:?}")));
+        }
+        if value.chars().any(char::is_control) {
+            return Err(Error::Usage(format!(
+                "invalid value for {key}: control characters are not allowed"
+            )));
+        }
+    }
     let text = read(config_path)?;
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
     for (key, value) in changes {
@@ -32,8 +42,7 @@ pub fn set_many(config_path: &Path, changes: &[(&str, &str)], dry_run: bool) -> 
     if dry_run {
         return Ok(());
     }
-    require_canonical_root(config_path)?;
-    lanpull_core::atomic::write(config_path, prospective.as_bytes())?;
+    lanpull_core::atomic::write_private(config_path, prospective.as_bytes())?;
     if is_canonical(config_path) {
         normalize_canonical(config_path)?;
     }
@@ -91,31 +100,20 @@ fn is_canonical(config_path: &Path) -> bool {
     config_path.parent() == Some(Path::new(lanpull_core::config::DEFAULT_CONFIG_DIR))
 }
 
-/// Refuse to edit the canonical configuration without root.
+/// Restore the canonical mode and, for a root edit, the directory owner.
 ///
-/// The atomic write replaces the file, so a normal user would leave it owned by
-/// itself, breaking the `root:<operator-group>` mode `0640` contract of
-/// The accounts and policy files are operator-owned and are not affected.
-fn require_canonical_root(config_path: &Path) -> Result<()> {
-    if is_canonical(config_path) && crate::init::effective_uid() != 0 {
-        return Err(Error::Usage(format!(
-            "editing the canonical {} needs root; run 'sudo lanpull ...'",
-            config_path.display()
-        )));
-    }
-    Ok(())
-}
-
-/// Restore the canonical ownership and mode after a root edit.
-///
-/// The group is the group of `/etc/lanpull` (the operator group set by
-/// `install`); the owner is root and the mode is `0640`, matching
+/// `make install` gives `/etc/lanpull` to the operator. A root invocation must
+/// not turn the file back into root-owned, or the unprivileged service and the
+/// operator's next edit lose access. A non-root edit already owns the file.
 fn normalize_canonical(config_path: &Path) -> Result<()> {
-    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    use std::os::unix::fs::PermissionsExt as _;
 
     let dir = config_path.parent().unwrap_or_else(|| Path::new("."));
-    let group = std::fs::metadata(dir)?.gid();
     std::fs::set_permissions(config_path, std::fs::Permissions::from_mode(0o640))?;
-    std::os::unix::fs::chown(config_path, Some(0), Some(group))?;
+    if crate::init::effective_uid() == 0 {
+        let metadata = std::fs::metadata(dir)?;
+        let (uid, gid) = crate::init::root_owner(dir, &metadata);
+        std::os::unix::fs::chown(config_path, Some(uid), Some(gid))?;
+    }
     Ok(())
 }

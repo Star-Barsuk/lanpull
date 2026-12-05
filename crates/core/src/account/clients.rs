@@ -16,6 +16,10 @@ use rand::distr::{Alphanumeric, SampleString};
 
 use crate::error::{Error, Result};
 
+/// The pattern an account name must match.
+pub const ACCOUNT_NAME_PATTERN: &str = "^[A-Za-z0-9][A-Za-z0-9._-]*$";
+/// The maximum accepted account-name length.
+const ACCOUNT_NAME_MAX: usize = 64;
 /// The length of a generated password.
 const PASSWORD_LEN: usize = 24;
 /// The length of a generated salt in bytes.
@@ -41,6 +45,22 @@ fn argon2_id() -> Result<Argon2<'static>> {
     )
     .map_err(|e| Error::Password(e.to_string()))?;
     Ok(Argon2::new(Algorithm::Argon2id, Version::V0x13, params))
+}
+
+/// Return `true` when `name` is a safe account name.
+///
+/// Account names become file-system path segments (`client-ready/<name>`) and
+/// the first field of the accounts file, so `/`, `:`, whitespace, control
+/// characters, `.` and `..` are rejected.
+pub fn valid_account_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if name.len() > ACCOUNT_NAME_MAX || !first.is_ascii_alphanumeric() {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
 /// One client account.
@@ -96,6 +116,12 @@ impl Clients {
         }
         let mut text = String::new();
         for account in self.accounts.values() {
+            if !valid_account_name(&account.name) {
+                return Err(Error::Account(format!(
+                    "invalid account name '{}': must match {ACCOUNT_NAME_PATTERN}",
+                    account.name
+                )));
+            }
             text.push_str(&account.name);
             text.push(':');
             text.push_str(&account.hash);
@@ -175,7 +201,11 @@ fn parse(text: &str) -> Clients {
         }
         let mut parts = line.splitn(4, ':');
         let name = match parts.next() {
-            Some(name) if !name.is_empty() => name.to_string(),
+            Some(name) if valid_account_name(name) => name.to_string(),
+            Some(name) => {
+                tracing::warn!(account = name, "skipping an account with an invalid name");
+                continue;
+            }
             _ => continue,
         };
         let hash = match parts.next() {
@@ -225,4 +255,25 @@ pub fn verify_password(hash: &str, password: &str) -> bool {
         return false;
     };
     argon2_id().is_ok_and(|argon2| argon2.verify_password(password.as_bytes(), &parsed).is_ok())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::missing_assert_message)]
+
+    use super::*;
+
+    #[test]
+    fn account_names_reject_path_and_record_separators() {
+        for name in ["", ".", "..", "../x", "a/b", "a:b", "a b", "a\nb", "\0"] {
+            assert!(!valid_account_name(name), "{name:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn account_names_accept_machine_style_names() {
+        for name in ["alpha", "client-01", "Laptop", "host.local", "a_b"] {
+            assert!(valid_account_name(name), "{name:?} must be accepted");
+        }
+    }
 }

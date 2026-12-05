@@ -9,10 +9,13 @@
 //! process exit code is unchanged.
 
 pub mod access;
+pub mod access_doctor;
 pub mod account;
+pub mod account_passwd;
 pub mod config;
 pub mod group;
 pub mod misc;
+pub mod names;
 pub mod network;
 pub mod output;
 pub mod service;

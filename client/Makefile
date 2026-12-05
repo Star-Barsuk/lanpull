@@ -70,8 +70,9 @@ coverage: $(STAMP) ## Run the client tests with coverage (floor 80%; not a gate)
 
 audit: $(STAMP) ## Audit the development tools for known vulnerabilities
 	# --disable-pip: no pip resolution and no auto-upgrade, so the audit is
-	# offline-safe (the hermetic gate has no network) and reproducible.
-	$(PIP_AUDIT) --disable-pip -r requirements-dev.txt
+	# reproducible. OSV keeps the check independent of the pypi.org JSON API,
+	# which is blocked in some locked-down build environments.
+	$(PIP_AUDIT) --disable-pip --vulnerability-service osv -r requirements-dev.txt
 
 lock-check: check-tools ## Fail when requirements-dev.txt is stale
 	@tmp=$$(mktemp); expected=$$(mktemp); \

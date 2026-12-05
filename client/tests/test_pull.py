@@ -91,18 +91,36 @@ def test_validate_path() -> None:
 
 
 def test_parse_manifest() -> None:
+    first = "a" * 64
+    second = "b" * 64
     data = {
         "scheme": "whole-file-v1",
         "generated_at": "2026-09-17T12:00:00Z",
         "files": [
-            {"path": "a.txt", "size": 5, "mtime": 100, "sha256": "aa"},
-            {"path": "sub/b.bin", "size": 10, "mtime": 200, "sha256": "bb"},
+            {"path": "a.txt", "size": 5, "mtime": 100, "sha256": first},
+            {"path": "sub/b.bin", "size": 10, "mtime": 200, "sha256": second},
         ],
     }
     scheme, entries = pull.parse_manifest(data)
     assert scheme == "whole-file-v1"
-    assert entries[0] == pull.Entry("a.txt", 5, 100.0, "aa")
+    assert entries[0] == pull.Entry("a.txt", 5, 100.0, first)
     assert entries[1].path == "sub/b.bin"
+
+
+def test_parse_manifest_rejects_invalid_fields() -> None:
+    digest = "a" * 64
+    base = {"path": "a.txt", "size": 5, "mtime": 100, "sha256": digest}
+    for bad in (
+        {**base, "size": -1},
+        {**base, "mtime": float("inf")},
+        {**base, "mtime": 10**400},
+        {**base, "sha256": "not-a-digest"},
+        {**base, "path": "a.txt", "size": True},
+    ):
+        with pytest.raises(pull.FatalError):
+            pull.parse_manifest({"scheme": "whole-file-v1", "files": [bad]})
+    with pytest.raises(pull.FatalError):
+        pull.parse_manifest({"scheme": "whole-file-v1", "files": [base, base]})
 
 
 def test_parse_manifest_rejects_bad_scheme() -> None:
@@ -530,6 +548,19 @@ def test_run_self_update_downloads_new_script(
     assert (tmp_path / "pull.py").read_bytes() == body
 
 
+def test_run_self_update_rejects_unknown_bundle_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(pull, "__version__", "1.0.0")
+    manifest: dict[str, object] = {
+        "version": "2.0.0",
+        "files": [{"path": "auth", "sha256": "a" * 64}],
+    }
+    client = cast("pull.HttpClient", _BundleClient(manifest, [b"leak\n"]))
+    with pytest.raises(pull.FatalError, match="invalid bundle manifest"):
+        pull.run_self_update(tmp_path, client, assume_yes=True)
+
+
 def _clean_options(**overrides: object) -> pull.Options:
     """Build a ``--clean`` Options with the given overrides."""
     values: dict[str, object] = {
@@ -647,6 +678,12 @@ def test_run_clean_skips_unsafe_mirror(tmp_path: Path) -> None:
     state.write_text("{}", encoding="utf-8")
     assert pull.run_clean(cdir, {"MIRROR_root": "/"}, _clean_options(yes=True)) == 0
     assert not state.exists()
+
+
+def test_unsafe_mirror_rejects_broad_paths(tmp_path: Path) -> None:
+    for path in (Path("/"), Path.home(), Path("/etc"), Path("/srv")):
+        assert pull._unsafe_mirror(path), path
+    assert not pull._unsafe_mirror(tmp_path / "mirror")
 
 
 def _manifest(files: list[tuple[str, bytes]]) -> dict[str, object]:

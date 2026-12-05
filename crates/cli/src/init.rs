@@ -24,17 +24,6 @@ pub fn run(config_path: &Path, args: &InitArgs) -> Result<Outcome> {
     let config_dir = config_path.parent().unwrap_or_else(|| Path::new("."));
     let canonical = config_dir == Path::new(core_config::DEFAULT_CONFIG_DIR);
 
-    // The canonical configuration needs root: it is created root-owned with the
-    // operator group. Refuse before touching the filesystem so a normal user
-    // gets an actionable message instead of a raw permission error. A dry run
-    // writes nothing and may run as anyone.
-    if !args.dry_run && canonical && effective_uid() != 0 {
-        return Err(Error::Usage(format!(
-            "{} needs root; run 'sudo lanpull init'",
-            config_dir.display()
-        )));
-    }
-
     let shares = resolve_shares(&args.shares, canonical)?;
     let state_dir = args
         .state_dir
@@ -71,7 +60,16 @@ pub fn run(config_path: &Path, args: &InitArgs) -> Result<Outcome> {
         ));
     }
 
-    std::fs::create_dir_all(config_dir)?;
+    std::fs::create_dir_all(config_dir).map_err(|e| {
+        if canonical && e.kind() == std::io::ErrorKind::PermissionDenied {
+            Error::Usage(format!(
+                "cannot create {}; run 'make install' first to create it with the operator owner",
+                config_dir.display()
+            ))
+        } else {
+            e.into()
+        }
+    })?;
     // A share created under `sudo` must belong to the operator, who is the one
     // who writes the files and runs the service; a root-owned 0755 directory
     // would leave the documented workflow unwritable.
@@ -257,24 +255,46 @@ pub fn ensure_share_ignore(dir: &Path) -> Result<()> {
 
 /// Give a canonical configuration the ownership the service needs.
 ///
-/// `/etc/lanpull` becomes `root:<group>` mode `0770` and the file
-/// `root:<group>` mode `0640`, where `<group>` comes from `$SUDO_GID` when the
-/// command ran under `sudo`. Outside `/etc/lanpull` nothing changes. The caller
-/// has already ensured the canonical path is only written as root.
+/// `/etc/lanpull` is `operator:<group>` mode `0750` and the file is mode
+/// `0640`. `make install` creates that ownership; this function only normalizes
+/// it after an edit. A root invocation (a legacy `sudo lanpull init`) keeps the
+/// directory owner instead of turning the files back into `root`, so the
+/// unprivileged service can still read them.
 fn harden_canonical(config_dir: &Path, config_path: &Path) -> Result<()> {
     if config_dir != Path::new(core_config::DEFAULT_CONFIG_DIR) {
         return Ok(());
     }
-    let group = std::env::var("SUDO_GID")
-        .ok()
-        .and_then(|value| value.parse::<u32>().ok());
-    std::fs::set_permissions(config_dir, std::fs::Permissions::from_mode(0o770))?;
+    let dir_meta = std::fs::metadata(config_dir)?;
+    std::fs::set_permissions(config_dir, std::fs::Permissions::from_mode(0o750))?;
     std::fs::set_permissions(config_path, std::fs::Permissions::from_mode(0o640))?;
-    if let Some(gid) = group {
-        std::os::unix::fs::chown(config_dir, Some(0), Some(gid))?;
-        std::os::unix::fs::chown(config_path, Some(0), Some(gid))?;
+    if effective_uid() == 0 {
+        let (uid, gid) = root_owner(config_dir, &dir_meta);
+        std::os::unix::fs::chown(config_dir, Some(uid), Some(gid))?;
+        std::os::unix::fs::chown(config_path, Some(uid), Some(gid))?;
     }
     Ok(())
+}
+
+/// The owner a root invocation must preserve for the canonical directory.
+pub fn root_owner(config_dir: &Path, metadata: &std::fs::Metadata) -> (u32, u32) {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let sudo_uid = std::env::var("SUDO_UID")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok());
+    let sudo_gid = std::env::var("SUDO_GID")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok());
+    if let (Some(uid), Some(gid)) = (sudo_uid, sudo_gid) {
+        return (uid, gid);
+    }
+    if metadata.uid() == 0 {
+        tracing::warn!(
+            path = %config_dir.display(),
+            "canonical configuration is root-owned; run 'make install' to hand it to the operator"
+        );
+    }
+    (metadata.uid(), metadata.gid())
 }
 
 /// The process's effective UID, read from `/proc/self/status`.

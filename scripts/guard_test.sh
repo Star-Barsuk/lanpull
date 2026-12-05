@@ -44,8 +44,10 @@ expect_success() { # <description> <command...>
 
 client=$tmp/client
 unit=$tmp/lanpull.service
+polkit=$tmp/50-lanpull.rules
 mkdir -p "$client"
 printf '[Unit]\n' >"$unit"
+printf '// polkit rule\n' >"$polkit"
 
 expect_fail "install refuses a system path as STATE_DIR" \
     "$script_dir/install.sh" --binary /bin/true --bin-dir "$tmp/bin" \
@@ -63,6 +65,20 @@ expect_fail "uninstall refuses a system path as STATE_DIR" \
     "$script_dir/uninstall.sh" --binary "$tmp/lanpull" --unit "$tmp/unit" \
     --state-dir / --conf-dir "$tmp/conf" --service lanpull-test.service
 
+expect_fail "uninstall refuses a trailing-slash system path" \
+    "$script_dir/uninstall.sh" --binary "$tmp/lanpull" --unit "$tmp/unit" \
+    --state-dir /tmp/ --conf-dir "$tmp/conf" --service lanpull-test.service
+
+expect_fail "uninstall refuses a parent-relative system path" \
+    "$script_dir/uninstall.sh" --binary "$tmp/lanpull" --unit "$tmp/unit" \
+    --state-dir /etc/.. --conf-dir "$tmp/conf" --service lanpull-test.service
+
+expect_fail "install refuses to run the service as root" \
+    "$script_dir/install.sh" --binary /bin/true --bin-dir "$tmp/bin" \
+    --unit-src "$unit" --unit-dest "$tmp/unit" --state-dir "$tmp/state" \
+    --operator root --group "$(id -gn)" --conf-dir "$tmp/conf" \
+    --client-dir "$client" --dry-run
+
 expect_fail "uninstall refuses HOME as CONFIG_DIR" \
     "$script_dir/uninstall.sh" --binary "$tmp/lanpull" --unit "$tmp/unit" \
     --state-dir "$tmp/state" --conf-dir "$HOME" --service lanpull-test.service
@@ -79,6 +95,14 @@ expect_success "install --dry-run accepts a temporary layout" \
     --unit-src "$unit" --unit-dest "$tmp/unit" --state-dir "$tmp/state" \
     --operator "$(id -un)" --group "$(id -gn)" --conf-dir "$tmp/conf" \
     --client-dir "$client" --dry-run
+
+expect_success "install --dry-run accepts share, polkit, and journal options" \
+    "$script_dir/install.sh" --binary /bin/true --bin-dir "$tmp/bin" \
+    --unit-src "$unit" --unit-dest "$tmp/unit" --state-dir "$tmp/state" \
+    --operator "$(id -un)" --group "$(id -gn)" --conf-dir "$tmp/conf" \
+    --client-dir "$client" --share-parent "$tmp/share" \
+    --polkit-src "$polkit" --polkit-dest "$tmp/polkit.d/50-lanpull.rules" \
+    --journal-group systemd-journal --dry-run
 
 expect_success "uninstall --dry-run accepts a temporary layout" \
     "$script_dir/uninstall.sh" --binary "$tmp/lanpull" --unit "$tmp/unit" \

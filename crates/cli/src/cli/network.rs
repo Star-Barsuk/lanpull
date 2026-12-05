@@ -365,10 +365,7 @@ fn use_profile(config_path: &Path, args: &UseArgs) -> Result<Outcome> {
         );
     }
 
-    if args.restart {
-        let restart = service::run(ServiceCommand::Restart)?;
-        lines.extend(restart.lines);
-    }
+    apply_restart(args, &mut lines)?;
 
     let mut outcome = Outcome::text(lines).with_data(&NetworkUsed {
         name: network.name,
@@ -382,6 +379,20 @@ fn use_profile(config_path: &Path, args: &UseArgs) -> Result<Outcome> {
         outcome = outcome.warn(warning);
     }
     Ok(outcome)
+}
+
+/// Restart the service after a switch, honoring `--dry-run`.
+fn apply_restart(args: &UseArgs, lines: &mut Vec<String>) -> Result<()> {
+    if !args.restart {
+        return Ok(());
+    }
+    if args.dry_run {
+        lines.push("would restart the service".to_string());
+        return Ok(());
+    }
+    let restart = service::run(ServiceCommand::Restart)?;
+    lines.extend(restart.lines);
+    Ok(())
 }
 
 /// Remove a network profile, optionally deleting its TLS material.
