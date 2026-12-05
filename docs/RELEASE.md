@@ -9,7 +9,7 @@ also be handed to the team directly.
 
 - The product version lives in `[workspace.package]` in ` Cargo.toml`;
  the git tag is `v<version>` and follows Semantic Versioning.
-- `client/VERSION` is the client's own self-update version (2.3.1 in the 1.0.0
+- `client/VERSION` is the client's own self-update version (2.3.2 in the 1.0.0
  release). It changes only when `pull.py` changes, and is listed in the
  release notes.
 - `CHANGELOG.md` is the source of the release notes; the archive carries the
@@ -21,8 +21,9 @@ also be handed to the team directly.
 make setup    # Rust toolchain and the gate tools, including cargo-about
 ```
 
-`make release-setup` remains available to install only
-`cargo-about` on a machine set up before it became part of `make setup`.
+`make setup` installs the pinned kantei tool set, including `cargo-about`. On a
+machine set up before the migration, `cargo install --locked cargo-about` is the
+fallback.
 
 ## Build
 
@@ -49,6 +50,7 @@ Output:
 ```text
 dist/lanpull-v1.0.0.tar.gz
 dist/SHA256SUMS
+dist/SHA256SUMS.minisig   # detached signature over the checksum list
 dist/COMMIT           # commit the archive was built from
 dist/lanpull-v1.0.0/       # staging directory, safe to delete
 ```
@@ -91,9 +93,10 @@ gh release edit v1.0.0 --draft=false
 
 `make publish` creates a public release directly. Both commands verify
 `dist/SHA256SUMS`, require the annotated tag to exist, to point at HEAD, and to
-carry the same hash; they also require `dist/COMMIT` to match HEAD. The script
-never creates or pushes a tag itself. It uploads the tarball, `SHA256SUMS`, and
-notes (the release notes plus the hash and the verification line). An existing
+carry the same hash; they also require `dist/COMMIT` to match HEAD and upload
+`SHA256SUMS.minisig` with the archive. The script never creates or pushes a tag
+itself. It uploads the tarball, `SHA256SUMS`, `SHA256SUMS.minisig`, and notes
+(the release notes plus the hash and the verification line). An existing
 release is not touched unless `scripts/publish.sh --clobber` is used, which
 replaces its assets and notes.
 
@@ -117,15 +120,16 @@ The archive contains no configuration, credentials, keys, or `CHANGELOG.md`.
 ## Verify
 
 ```bash
+rsign verify -p release.pub SHA256SUMS
 sha256sum -c SHA256SUMS
 tar -xzf lanpull-v1.0.0.tar.gz
 ./lanpull-v1.0.0/bin/lanpull --version     # 1.0.0
-./lanpull-v1.0.0/client/pull.py --version    # 2.3.1
+./lanpull-v1.0.0/client/pull.py --version    # 2.3.2
 ```
 
-Compare the hash with the one in the annotated tag (`git show v1.0.0`). The
-checksum detects a corrupted or replaced archive when the tag is obtained from
-a different channel than the archive.
+`release.pub` is committed in the source repository. Compare the hash with the
+one in the annotated tag (`git show v1.0.0`). The signature authenticates the
+checksum list; the checksum detects a corrupted or replaced archive.
 
 ## Rollback
 

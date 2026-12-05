@@ -1,7 +1,7 @@
 # lanpull server configuration template.
-# The real file is /etc/lanpull/lanpull.conf; create it with `sudo lanpull init`
-# (which fills in this machine's values), or copy this template and adjust by
-# hand. It is never committed; the service reads it via `root:<group>` mode 640.
+# The real file is /etc/lanpull/lanpull.conf; `make install` creates the
+# operator-owned directory, then `lanpull init` fills in this machine's values.
+# It is never committed; the service reads it as `<operator>:<group>` mode 0640.
 
 # One SHARE_<name>=<path> key per share; at least one is required. The name
 # matches ^[a-z0-9][a-z0-9_-]*$ and is the share identity used by clients and

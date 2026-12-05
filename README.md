@@ -126,8 +126,8 @@ total: downloaded 4 files, 1.9 GB; deleted 1; errors 0
 <a id="quick-start"></a>
 ## 🚀 Quick start
 
-The end-to-end lifecycle. Steps that need root are marked; everything else runs
-as the operator.
+The end-to-end lifecycle. Only `make install` and teardown need root; every
+`lanpull` command runs as the operator.
 
 ### 1. Build and install the server
 
@@ -146,26 +146,26 @@ After `make install`, the operator drives the server with the installed
 ### 2. Create the configuration and certificate
 
 ```bash
-sudo lanpull init --share default=<share-dir>   # root; derives SERVER_IP
-lanpull cert                                    # SAN = SERVER_IP, 127.0.0.1, localhost
+lanpull init --share default=<share-dir>   # operator; derives SERVER_IP
+lanpull cert                               # SAN = SERVER_IP, 127.0.0.1, localhost
 ```
 
-`lanpull init` derives `SERVER_IP` from the main routing table. Because the
-target is the canonical `/etc/lanpull/lanpull.conf`, it must run as root; it sets
-`/etc/lanpull` to `root:<operator-group>` mode `0770` and the file to mode
-`0640`, so the service (running as the operator) can read it and the operator
-can manage accounts and policy without `sudo`. All other commands run as the
-installing user. The canonical layout is:
+`lanpull init` derives `SERVER_IP` from the main routing table. It runs as the
+operator: `make install` creates `/etc/lanpull` with the operator owner
+(`0750`) and the file is written as `0640`. Every `lanpull` command then runs
+without `sudo`; only `make install`, `make uninstall`, and `make wipe` need
+root. The canonical layout is:
 
 ```text
 /usr/local/bin/lanpull                  the binary
-/etc/lanpull/                           root:<operator-group>, mode 0770
-  lanpull.conf                          configuration (root:group, 0640)
-  lanpull.clients                       accounts (operator-owned, 0600)
-  lanpull.access.json                   access policy (operator-owned, 0600)
-  lanpull.networks.json                 network profiles (operator-owned, 0600)
+/etc/lanpull/                           <operator>:<group>, mode 0750
+  lanpull.conf                          configuration (<operator>:<group>, 0640)
+  lanpull.clients                       accounts (<operator>, 0600)
+  lanpull.access.json                   access policy (<operator>, 0600)
+  lanpull.networks.json                 network profiles (<operator>, 0600)
 /var/lib/lanpull/                       state, owned by the operator
 /etc/systemd/system/lanpull.service     unit (reads /etc/lanpull/lanpull.conf)
+/etc/polkit-1/rules.d/50-lanpull.rules  lets the operator manage that unit
 ```
 
 ### 3. Declare access and create accounts
@@ -195,8 +195,13 @@ copies it to the client machine; see [Register a client](docs/REFERENCE.md#regis
 
 ```bash
 lanpull share rescan       # or: lanpull access apply
-lanpull service start
+lanpull service start      # no sudo: make install adds the polkit rule
+lanpull service logs -n 50 --no-follow
 ```
+
+`make install` also adds the operator to `systemd-journal` so `service logs`
+works without `sudo`; a session created before the install may need `sg
+systemd-journal -c ...`, which the CLI retries automatically.
 
 > [!WARNING]
 > `serve` binds to `0.0.0.0` by default. Restrict access to the LAN with the
@@ -322,9 +327,10 @@ the release workflow requires an external gate receipt (`GATE_RECEIPT`).
 ## 📦 Releases
 
 Release archives are built from a tagged commit with `make release` and
-attached to a GitHub Release (draft first). The latest release is v1.0.0; the
-contents, checksum, and verification steps are in
-[docs/RELEASE.md](docs/RELEASE.md).
+attached to a GitHub Release (draft first). The 1.0.0 tag and its GitHub
+Release were withdrawn before publication; the next release is built from a
+fresh tagged commit. The contents, checksum, signature, and verification steps
+are in [docs/RELEASE.md](docs/RELEASE.md).
 
 ---
 

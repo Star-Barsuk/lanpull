@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 The planned first supported release. The client script keeps its own technical
-version (2.3.1) for self-update; the product version is 1.0.0. The 1.0.0 tag
+version (2.3.2) for self-update; the product version is 1.0.0. The 1.0.0 tag
 and GitHub Release were withdrawn before publication; the content below is the
 release candidate.
 
@@ -41,7 +41,9 @@ release candidate.
 
 - The client gate runs on Python 3.11 with a hash-locked tool set and now
   checks that `requirements-dev.txt` matches `requirements-dev.in`;
-  `make client-format` formats the client.
+  `make client-format` formats the client. The lock was refreshed (filelock
+  4.3.3 and the transitive dev tools) to clear OSV advisories, and the audit
+  uses the OSV service so it does not depend on the blocked pypi.org JSON API.
 - Unused license allowances were removed from `deny.toml`/`about.toml`, and the
   detached fuzz lockfile was refreshed to match the workspace crates.
 - The release profile keeps overflow checks, thin LTO, one codegen unit, and
@@ -106,6 +108,28 @@ release candidate.
 - `account remove` deletes the staged folder that held a plaintext password.
 - The client no longer prints a traceback for an `OSError`, Ctrl-C, or a
   missing terminal, and writes `state.json` atomically.
+- `lanpull service logs` now runs `journalctl` instead of passing journal
+  arguments to `systemctl`; it follows only on a terminal unless `--follow` is
+  given.
+- The canonical `/etc/lanpull` directory and configuration are operator-owned,
+  so `lanpull init`, `config set`, `share add`, and `network use` need no
+  `sudo`; `make install` migrates an existing root-owned directory.
+- `make install` adds a polkit rule scoped to `lanpull.service` and the
+  operator to `systemd-journal`, so service control and logs need no `sudo`.
+- Atomic writes preserve the destination owner, so `arm.json`, accounts,
+  policy, manifests, and the TLS key stay readable by the service after a
+  legacy `sudo lanpull ...` command (D110).
+- Account, group, and policy-principal names are validated before they become
+  path segments or accounts-file fields; `account add ../escape` is rejected.
+- `account passwd`, `account create`, and `account remove` no longer leave a
+  half-applied password, account line, or staged plaintext credential on a
+  failed write.
+- `--dry-run` on `network use --restart` no longer restarts the service.
+- `publish` uploads `SHA256SUMS.minisig`, so the signed checksum list is
+  available next to the archive.
+- The client trusts only its pinned certificate (no system trust store),
+  restricts self-update to `pull.py`/`VERSION`, rejects broad mirror roots, and
+  validates manifest sizes, timestamps, digests, and duplicate paths.
 
 ### Security
 

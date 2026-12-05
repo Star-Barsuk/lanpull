@@ -27,7 +27,7 @@ Detailed reference for the lanpull server and client. See
            cert             self-signed certificate (SAN = IPs + localhost)
            network          per-network address + certificate profiles
            status           warn on stale manifests / symlinks / policy
-         /etc/lanpull/lanpull.conf     configuration (root:group, mode 640)
+         /etc/lanpull/lanpull.conf     configuration (operator:group, mode 640)
          /etc/lanpull/lanpull.{clients,access.json,networks.json}   accounts + policy (mode 600)
          $STATE_DIR/                manifests, caches, TLS material, log
                       |
@@ -107,8 +107,10 @@ Create the configuration and state for this machine.
 
 `init` creates the configuration directory, the share directories, the state
 directory (when permitted), and a commented `.lanpullignore` template in each
-share. Against the canonical path it must run as root and applies the
-`root:<operator-group>` ownership described in the README. A malformed `--share`
+share. It runs as the operator against the canonical path, whose
+`<operator>:<group>` ownership is created by `make install`. The default share
+is `/srv/lanpull/share` (the install creates its parent) on the canonical path
+and `$HOME/lanpull-share` on a development configuration. A malformed `--share`
 or an invalid share name is a usage error.
 
 ### `lanpull serve`
@@ -148,9 +150,9 @@ Without `--force`, an existing certificate is a usage error.
 | `share add <name> <dir>` | Append a `SHARE_<name>` line and create the `.lanpullignore` template (`--dry-run`). |
 
 A share is never removed by a command: delete its `SHARE_<name>` line by hand,
-or repoint it with `config set`. Against the canonical configuration, `share
-add` needs root. Any command that regenerates manifests prints one line per
-share; `-v` adds a per-account breakdown.
+or repoint it with `config set`. The canonical configuration is operator-owned,
+so `share add` needs no `sudo`. Any command that regenerates manifests prints
+one line per share; `-v` adds a per-account breakdown.
 
 ### `lanpull access`
 
@@ -220,8 +222,8 @@ from any LAN address.
 
 `config set` accepts `STATE_DIR`, `BIND`, `PORT`, `SERVER_IP`, `CERT_PATH`,
 `KEY_PATH`, `CLIENTS_PATH`, `ACCESS_PATH`, `NETWORKS_PATH`, and `AUDIT_LOG`; it
-refuses `SHARE_<name>` (use `share add`) and an empty value. Against the
-canonical configuration it needs root.
+refuses `SHARE_<name>` (use `share add`), an empty value, and control characters.
+The canonical configuration is operator-owned, so it needs no `sudo`.
 
 ### `lanpull network`
 
@@ -251,16 +253,18 @@ export`), and every round still needs `lanpull account arm`.
 ```bash
 lanpull network add home   --ip <server-ip-home>
 lanpull network add office --ip <server-ip-office> --generate
-sudo lanpull network use office --restart
+lanpull network use office --restart   # no sudo: the polkit rule covers the unit
 lanpull account arm --all --ttl 15m
 ```
 
 ### `lanpull service`
 
-Thin wrappers over `systemctl`. `start`/`stop`/`restart` report one line;
-`status` and `logs` pass the `systemctl` output through (an inactive unit is a
-normal result, not an error). The unit does not autostart on boot and has no
-`[Install]` section, so the operator starts it explicitly for a round.
+Thin wrappers over `systemctl` and `journalctl`. `start`/`stop`/`restart` report
+one line and need no `sudo`: `make install` adds a polkit rule scoped to
+`lanpull.service`. `status` passes `systemctl status` through (an inactive unit
+is a normal result, not an error); `logs` streams the journal. The unit does not
+autostart on boot and has no `[Install]` section, so the operator starts it
+explicitly for a round.
 
 | Command | Purpose |
 | --- | --- |
@@ -268,7 +272,7 @@ normal result, not an error). The unit does not autostart on boot and has no
 | `service stop` | Stop the unit. |
 | `service restart` | Restart the unit. |
 | `service status` | Pass `systemctl status` through. |
-| `service logs` | Forward to `journalctl` (`-n`, `--since`, `--no-follow`, `--priority`). |
+| `service logs` | Forward to `journalctl` (`-n`, `--since`, `--follow`, `--no-follow`, `--priority`). It follows only on a terminal unless `--follow` is given. |
 
 ### `lanpull audit`
 
