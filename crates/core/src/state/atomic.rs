@@ -110,3 +110,59 @@ pub fn write(path: &Path, bytes: &[u8]) -> Result<()> {
 pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     write_with_mode(path, bytes, 0o600)
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::missing_assert_message)]
+
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use super::*;
+
+    fn effective_uid() -> u32 {
+        fs::read_to_string("/proc/self/status")
+            .unwrap()
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("Uid:")?
+                    .split_whitespace()
+                    .nth(1)?
+                    .parse::<u32>()
+                    .ok()
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn destination_owner_follows_the_existing_file_or_its_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let parent = fs::metadata(dir.path()).unwrap();
+        assert_eq!(destination_owner(&path), Some((parent.uid(), parent.gid())));
+
+        fs::write(&path, b"x").unwrap();
+        let file = fs::metadata(&path).unwrap();
+        assert_eq!(destination_owner(&path), Some((file.uid(), file.gid())));
+    }
+
+    #[test]
+    fn running_as_root_matches_the_effective_uid() {
+        assert_eq!(running_as_root(), effective_uid() == 0);
+    }
+
+    #[test]
+    fn write_replaces_the_content_and_private_write_uses_mode_600() {
+        let dir = tempfile::tempdir().unwrap();
+        let public = dir.path().join("public");
+        let private = dir.path().join("private");
+
+        write(&public, b"first").unwrap();
+        write(&public, b"second").unwrap();
+        assert_eq!(fs::read(&public).unwrap(), b"second");
+
+        write_private(&private, b"secret").unwrap();
+        assert_eq!(fs::read(&private).unwrap(), b"secret");
+        let mode = fs::metadata(&private).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+}

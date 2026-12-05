@@ -147,6 +147,13 @@ mod tests {
         assert_eq!(to_relative_string(root, &nested).unwrap(), "a/b.txt");
     }
 
+    #[test]
+    fn join_validates_before_joining() {
+        let root = Path::new("/share");
+        assert_eq!(join(root, "a/b").unwrap(), root.join("a/b"));
+        assert!(join(root, "../escape").is_err());
+    }
+
     use proptest::prelude::*;
 
     fn safe_segment() -> impl Strategy<Value = String> {

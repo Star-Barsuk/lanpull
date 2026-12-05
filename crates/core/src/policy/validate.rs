@@ -115,3 +115,87 @@ fn validate_deltas(share: &str, principal: &str, deltas: &Deltas, group: bool) -
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::missing_assert_message)]
+
+    use super::*;
+    use crate::policy::{Policy, SharePolicy};
+
+    #[test]
+    fn a_valid_policy_passes() {
+        let mut policy = Policy::new();
+        let share = policy.share_mut("reports").unwrap();
+        share.public.insert("**".to_string());
+        share.clients.insert("alpha".to_string(), Deltas::default());
+        share.groups.insert("staff".to_string(), Deltas::default());
+        policy.group_mut("staff").unwrap();
+        assert!(groups(&policy).is_ok());
+        assert!(shares(&policy).is_ok());
+    }
+
+    #[test]
+    fn invalid_group_names_and_members_are_rejected() {
+        let mut bad_name = Policy::new();
+        bad_name.groups.insert("Bad".to_string(), Group::default());
+        assert!(groups(&bad_name).is_err());
+
+        let mut bad_member = Policy::new();
+        bad_member
+            .group_mut("staff")
+            .unwrap()
+            .members
+            .insert("../escape".to_string());
+        assert!(groups(&bad_member).is_err());
+    }
+
+    #[test]
+    fn cyclic_groups_are_rejected() {
+        let mut policy = Policy::new();
+        policy
+            .group_mut("a")
+            .unwrap()
+            .members
+            .insert("b".to_string());
+        policy
+            .group_mut("b")
+            .unwrap()
+            .members
+            .insert("a".to_string());
+        assert!(groups(&policy).is_err());
+    }
+
+    #[test]
+    fn invalid_share_and_principal_names_are_rejected() {
+        let mut bad_share = Policy::new();
+        bad_share
+            .shares
+            .insert("Bad".to_string(), SharePolicy::default());
+        assert!(shares(&bad_share).is_err());
+
+        let mut bad_account = Policy::new();
+        bad_account
+            .share_mut("reports")
+            .unwrap()
+            .clients
+            .insert("../escape".to_string(), Deltas::default());
+        assert!(shares(&bad_account).is_err());
+
+        let mut bad_group = Policy::new();
+        bad_group
+            .share_mut("reports")
+            .unwrap()
+            .groups
+            .insert("Bad".to_string(), Deltas::default());
+        assert!(shares(&bad_group).is_err());
+    }
+
+    #[test]
+    fn invalid_paths_in_deltas_are_rejected() {
+        let mut policy = Policy::new();
+        let share = policy.share_mut("reports").unwrap();
+        share.public.insert("_lanpull/leak".to_string());
+        assert!(shares(&policy).is_err());
+    }
+}

@@ -276,4 +276,20 @@ mod tests {
             assert!(valid_account_name(name), "{name:?} must be accepted");
         }
     }
+
+    #[test]
+    fn account_name_length_boundary_is_inclusive_at_64() {
+        let accepted = "a".repeat(ACCOUNT_NAME_MAX);
+        let rejected = "a".repeat(ACCOUNT_NAME_MAX + 1);
+        assert!(valid_account_name(&accepted));
+        assert!(!valid_account_name(&rejected));
+    }
+
+    #[test]
+    fn parse_skips_invalid_account_names() {
+        let clients = parse("alpha:HASH\n../escape:HASH\n");
+        assert_eq!(clients.iter().count(), 1);
+        assert!(clients.get("alpha").is_some());
+        assert!(clients.get("../escape").is_none());
+    }
 }
